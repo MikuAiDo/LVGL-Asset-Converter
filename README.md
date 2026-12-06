@@ -1,5 +1,7 @@
 # LVGL 9 素材转换器
 
+[下载 Windows x64 便携版](https://github.com/MikuAiDo/LVGL-Asset-Converter/releases/latest)
+
 便携版适用于 Windows x64。解压整个目录后双击 `LVGL_Asset_Converter.exe`，保留同级的 `_internal` 文件夹。图片和字体转换均在本机完成。
 
 右上角可切换图片和字体，两页会保留本次输入。按 `Ctrl+O` 为当前页面选择图片或字体 .c，按 `Ctrl+Enter` 导出。软件会记住上次成功导出的目录，点击「打开目录」即可查看文件。
