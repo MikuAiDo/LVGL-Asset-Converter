@@ -57,3 +57,30 @@ static const lv_font_fmt_txt_cmap_t cmaps[] = {
 };
 const lv_font_t my_font = {0};
 """)
+
+    def test_imports_hyphenated_declaration_without_claiming_a_builtin_font(self):
+        source = """
+/*
+ * Size: 50 px
+ * Opts: --font DINPro-Medium.ttf --symbols AB --format lvgl
+ */
+static const lv_font_fmt_txt_cmap_t cmaps[] = {
+    {.range_start = 65, .range_length = 2, .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY}
+};
+const lv_font_t DINPro-Medium_50 = {0};
+"""
+        self.assertEqual(self.read(source),
+                         ImportedFont("AB", None, 50, "DINPro_Medium_50", "DINPro-Medium.ttf"))
+
+    def test_explicit_unknown_source_takes_priority_over_a_matching_filename(self):
+        source = """
+/*
+ * Size: 16 px
+ * Opts: --font "Other Font.ttf" --symbols 0
+ */
+static const lv_font_fmt_txt_cmap_t cmaps[] = {
+    {.range_start = 48, .range_length = 1, .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY}
+};
+const lv_font_t HarmonyOS_Sans_SC_Bold_16 = {0};
+"""
+        self.assertEqual(self.read(source).font, None)

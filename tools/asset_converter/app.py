@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import unicodedata
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, QThread, QUrl, Signal
@@ -71,11 +72,13 @@ class ConversionJob(QThread):
     image_started = Signal(int)
     image_finished = Signal(int, str)
 
-    def __init__(self, image_outputs, color, font_options, parent):
+    def __init__(self, image_outputs, color, font_options, parent, image_rows=None):
         super().__init__(parent)
         self.image_outputs = image_outputs
         self.color = color
         self.font_options = font_options
+        self.image_rows = image_rows
+        self.details = []
 
     def run(self):
         outputs, errors, notes = [], [], []
@@ -88,20 +91,25 @@ class ConversionJob(QThread):
                 if missing:
                     sample = "、".join(f"{char} (U+{ord(char):04X})" for char in missing[:12])
                     notes.append(f"缺少 {len(missing)} 个字形：{sample}{'…' if len(missing) > 12 else ''}")
+                    if len(missing) > 12:
+                        self.details.append("全部缺失字形：\n" + "、".join(
+                            f"{char} (U+{ord(char):04X})" for char in missing
+                        ))
                 if summary["needsLargeFont"]:
                     notes.append("使用此字体时，在 lv_conf.h 中设置 LV_FONT_FMT_TXT_LARGE 1。")
             except Exception as error:
                 errors.append(str(error))
         else:
             for index, (source, destination) in enumerate(self.image_outputs, 1):
-                self.image_started.emit(index - 1)
+                row = self.image_rows[index - 1] if self.image_rows is not None else index - 1
+                self.image_started.emit(row)
                 try:
                     convert_image(source, destination, self.color)
                     outputs.append(destination)
-                    self.image_finished.emit(index - 1, "")
+                    self.image_finished.emit(row, "")
                 except Exception as error:
                     errors.append(f"{source.name}：{error}")
-                    self.image_finished.emit(index - 1, str(error))
+                    self.image_finished.emit(row, str(error))
                 self.progress.emit(index)
         self.report.emit(outputs, errors, notes)
 
@@ -196,6 +204,11 @@ class ConverterWindow(QWidget):
         self.result_folder.clicked.connect(self._open_result_folder)
         self.result_folder.hide()
         footer.addWidget(self.result_folder)
+        self.retry_failed = QPushButton("重试失败项")
+        self.retry_failed.setObjectName("link")
+        self.retry_failed.clicked.connect(lambda: self._export(failed_only=True))
+        self.retry_failed.hide()
+        footer.addWidget(self.retry_failed)
         footer.addWidget(self.export)
         root.addLayout(footer)
         self.progress = QProgressBar()
@@ -203,7 +216,7 @@ class ConverterWindow(QWidget):
         self.progress.hide()
         root.addWidget(self.progress)
         self.tabs.currentChanged.connect(self._switch_mode)
-        self.folder.textChanged.connect(self._reset_status)
+        self.folder.textChanged.connect(self._output_changed)
         QShortcut(QKeySequence.StandardKey.Open, self, activated=self._choose_input)
         for key in ("Ctrl+Return", "Ctrl+Enter"):
             QShortcut(QKeySequence(key), self, activated=self.export.click)
@@ -213,6 +226,16 @@ class ConverterWindow(QWidget):
 
     def _switch_mode(self, index):
         self.mode_buttons[index].setChecked(True)
+        self.retry_failed.setVisible(index == 0 and any(
+            state == "失败" for state, _ in self.image_results.values()
+        ))
+        self._reset_status()
+
+    def _output_changed(self):
+        self.image_results.clear()
+        for row in range(self.images.count()):
+            self._show_image_result(row, "", "")
+        self.retry_failed.hide()
         self._reset_status()
 
     def _choose_input(self):
@@ -313,6 +336,7 @@ class ConverterWindow(QWidget):
         self.font = ChoiceBox()
         self.font.setAccessibleName("字体")
         self.font.addItems(FONTS)
+        self.font.setPlaceholderText("请选择字体")
         self.size = QSpinBox()
         self.size.setAccessibleName("字号")
         self.size.setRange(1, 255)
@@ -393,6 +417,7 @@ class ConverterWindow(QWidget):
         self.color_hint.setText(hints[self.color.currentText()])
         if hasattr(self, "export"):
             self.image_results.clear()
+            self.retry_failed.hide()
             for row in range(self.images.count()):
                 self._show_image_result(row, "", "")
             self._reset_status()
@@ -423,11 +448,15 @@ class ConverterWindow(QWidget):
         self.custom_font_filename = False
         self.new_font.hide()
         self.symbols.setPlainText("")
+        if self.font.currentIndex() < 0:
+            self.font.setCurrentIndex(0)
+        self._update_font()
         self.symbols.setFocus()
 
     def _update_font(self):
         name = self.font.currentText()
-        symbols = clean_symbols(self.symbols.document().toRawText())
+        raw_symbols = self.symbols.document().toRawText()
+        symbols = clean_symbols(raw_symbols)
         self.char_count.setText(f"{len(symbols)} 个不同字符")
         default_name = self._default_font_filename()
         self.font_info.setPlaceholderText(default_name)
@@ -435,7 +464,7 @@ class ConverterWindow(QWidget):
             self.font_info.setText(default_name)
         preview_size = min(self.size.value(), 48)
         self.preview_title.setText("字形预览" if preview_size == self.size.value() else "字形预览 · 缩至 48 px")
-        family = self.font_families[name]
+        family = self.font_families.get(name, [])
         if family:
             sample_font = QFont(family[0])
             sample_font.setWeight({"Bold": QFont.Weight.Bold, "Medium": QFont.Weight.Medium,
@@ -443,7 +472,10 @@ class ConverterWindow(QWidget):
             sample_font.setPixelSize(preview_size)
             self.sample.setFont(sample_font)
         self.sample.setFixedHeight(max(44, self.sample.fontMetrics().height() + 10))
-        self.sample.set_sample(symbols[:80] if symbols else "菜单设置  Aa 123")
+        sample = "".join(" " if unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} else char
+                         for char in raw_symbols[:80])
+        self.sample.set_sample(sample if sample else "菜单设置  Aa 123")
+        self.sample.setToolTip("按输入顺序显示前 80 个字符，换行显示为空格。")
         if hasattr(self, "export"):
             self._reset_status()
 
@@ -472,6 +504,7 @@ class ConverterWindow(QWidget):
         self.open_folder.setEnabled(exists)
         image_tab = self.tabs.currentIndex() == 0
         ready = self.sources if image_tab else clean_symbols(self.symbols.document().toRawText())
+        font_missing = not image_tab and self.font.currentIndex() < 0
         name_error = self.image_name_error if image_tab else ""
         if not image_tab:
             try:
@@ -479,11 +512,14 @@ class ConverterWindow(QWidget):
             except ValueError as error:
                 name_error = str(error)
         self.export.setText("正在导出…" if busy else ("导出图片 .c" if image_tab else "导出字体 .c"))
-        self.export.setEnabled(bool(ready and folder) and not busy and not name_error)
+        self.export.setEnabled(bool(ready and folder) and not busy and not name_error and not font_missing)
+        self.retry_failed.setEnabled(bool(folder) and image_tab and not busy and not name_error)
         if not busy and name_error:
             self.status.setText(name_error)
         elif not busy and not self.status.text():
-            if not ready:
+            if font_missing:
+                self.status.setText("未识别源字体，请选择字体后再导出。")
+            elif not ready:
                 self.status.setText("等待添加图片" if image_tab else "等待输入字符")
             elif not folder:
                 self.status.setText("请选择输出目录")
@@ -559,7 +595,7 @@ class ConverterWindow(QWidget):
 
     def _image_started(self, row):
         self._show_image_result(row, "转换中", "")
-        self.status.setText(f"正在转换 {row + 1} / {len(self.sources)} · {self.sources[row].name}")
+        self.status.setText(f"正在转换 · {self.sources[row].name}")
 
     def _image_finished(self, row, error):
         state = "失败" if error else "完成"
@@ -567,12 +603,20 @@ class ConverterWindow(QWidget):
         self._show_image_result(row, state, error or "已导出")
 
     def _update_image_plan(self):
+        previous = dict(self.image_plan)
         try:
             self.image_plan = image_exports(self.sources, Path("."), self.image_names)
             self.image_name_error = ""
         except ValueError as error:
             self.image_plan = []
             self.image_name_error = str(error)
+        current = dict(self.image_plan)
+        for row, source in enumerate(self.sources):
+            if source in previous and previous[source] != current.get(source):
+                self.image_results.pop(source, None)
+                self._show_image_result(row, "", "")
+        if hasattr(self, "retry_failed") and not any(state == "失败" for state, _ in self.image_results.values()):
+            self.retry_failed.hide()
 
     def _edit_image_name(self, source, text):
         self.image_results.pop(source, None)
@@ -633,6 +677,8 @@ class ConverterWindow(QWidget):
         self.tabs.setCurrentIndex(1)
         if imported.font:
             self.font.setCurrentText(imported.font)
+        else:
+            self.font.setCurrentIndex(-1)
         if imported.size:
             self.size.setValue(imported.size)
 
@@ -642,8 +688,11 @@ class ConverterWindow(QWidget):
         self.symbols.ensureCursorVisible()
 
         status = f"已从 {path.name} 导入 {len(imported.symbols)} 个字符，可继续追加。"
-        if not (imported.font and imported.size):
-            status += " 请确认字体和字号。"
+        if not imported.font:
+            source_name = imported.source_font or "原字体"
+            status += f" {source_name} 未匹配内置字体，请选择字体后再导出。"
+        if not imported.size:
+            status += " 请确认字号。"
         self.status.setText(status)
 
     def _remove_images(self):
@@ -660,6 +709,7 @@ class ConverterWindow(QWidget):
         self.sources.clear()
         self.image_names.clear()
         self.image_results.clear()
+        self.retry_failed.hide()
         self._update_image_plan()
         self.images.clear()
         self._reset_status()
@@ -704,7 +754,7 @@ class ConverterWindow(QWidget):
                 self._add_images(names)
                 event.acceptProposedAction()
 
-    def _export(self):
+    def _export(self, failed_only=False):
         if self.job or not self.export.isEnabled():
             return
         try:
@@ -716,7 +766,12 @@ class ConverterWindow(QWidget):
 
         images, font_options = [], None
         if self.tabs.currentIndex() == 0:
-            images = [(source, folder / target.name) for source, target in self.image_plan]
+            selected = [(row, source, target) for row, (source, target) in enumerate(self.image_plan)
+                        if not failed_only or self.image_results.get(source, ("", ""))[0] == "失败"]
+            images = [(source, folder / target.name) for _, source, target in selected]
+            image_rows = [row for row, _, _ in selected]
+            if not images:
+                return
             targets = [destination for _, destination in images]
         else:
             font, size = self.font.currentText(), self.size.value()
@@ -740,11 +795,14 @@ class ConverterWindow(QWidget):
 
         self.completed = None
         self.result_folder.hide()
+        self.retry_failed.hide()
         if images:
-            self.image_results.clear()
-            for row in range(self.images.count()):
+            if not failed_only:
+                self.image_results.clear()
+            for row in image_rows:
                 self._show_image_result(row, "等待", "")
-        self.job = ConversionJob(images, self.color.currentText(), font_options, self)
+        self.job = ConversionJob(images, self.color.currentText(), font_options, self,
+                                 image_rows if images else None)
         self.job.report.connect(self._store_report)
         self.job.progress.connect(self.progress.setValue)
         self.job.image_started.connect(self._image_started)
@@ -763,6 +821,7 @@ class ConverterWindow(QWidget):
         self.completed = outputs, errors, notes
 
     def _finish(self):
+        details = self.job.details
         self.job.deleteLater()
         self.job = None
         self.tabs.setEnabled(True)
@@ -777,6 +836,8 @@ class ConverterWindow(QWidget):
             status = f"已导出 {outputs[0].name}"
         if errors:
             status += f" · {len(errors)} 个失败"
+        if any(state == "失败" for state, _ in self.image_results.values()) and self.tabs.currentIndex() == 0:
+            self.retry_failed.show()
         self.status.setText(status)
         self._refresh()
         if errors or notes:
@@ -786,8 +847,8 @@ class ConverterWindow(QWidget):
             message.setTextFormat(Qt.TextFormat.PlainText)
             message.setText(status)
             message.setInformativeText("\n".join(notes + errors[:3]))
-            if len(errors) > 3:
-                message.setDetailedText("\n".join(errors))
+            if len(errors) > 3 or details:
+                message.setDetailedText("\n\n".join(details + errors))
             message.exec()
 
     def closeEvent(self, event):

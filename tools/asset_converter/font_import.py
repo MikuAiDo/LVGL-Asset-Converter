@@ -4,14 +4,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .conversion import FONTS, clean_symbols
+from .conversion import FONTS, clean_symbols, font_identifier
 
 
 CMAP = re.compile(r"\blv_font_fmt_txt_cmap_t\s+\w+\s*\[\s*\d*\s*\]\s*=\s*\{(.*?)\}\s*;",
                   re.DOTALL)
 COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
 FONT_NAME = re.compile(rf"\b({'|'.join(FONTS)})(?:_(\d{{1,3}}))?(?!\w)", re.IGNORECASE)
-FONT_DECLARATION = re.compile(r"\blv_font_t\s+(\w+)\s*=")
+FONT_DECLARATION = re.compile(r"\blv_font_t\s+([\w]+(?:-[\w]+)*)\s*=")
 SIZE_HEADER = re.compile(r"^[ \t]*\*[ \t]*Size:[ \t]*(\d{1,3})[ \t]+px\b", re.MULTILINE)
 INVALID_CMAP = "字体文件的字符映射表不完整，或使用了不支持的格式。"
 
@@ -22,6 +22,7 @@ class ImportedFont:
     font: str | None
     size: int | None
     identifier: str
+    source_font: str | None = None
 
 
 def _number(value: str) -> int:
@@ -89,10 +90,14 @@ def read_font_c(path: Path) -> ImportedFont:
     header = source[:4096]
     name = FONT_NAME.fullmatch(declaration[1]) or FONT_NAME.fullmatch(path.stem) or FONT_NAME.search(header)
     # The original identifier can survive a later change to the typeface.
-    option = re.search(r"^\s*\* Opts: [^\r\n]*?--font\s+(\w+)\.ttf\b", header, re.MULTILINE)
-    family = option[1] if option else name[1] if name else ""
+    option = re.search(r"""--font\s+(?:"([^"]+)"|'([^']+)'|(\S+))""", header)
+    source_font = next((part for part in option.groups() if part is not None), None) if option else None
+    family = Path(source_font.replace("\\", "/")).stem if source_font else name[1] if name else ""
     font = next((font for font in FONTS if font.casefold() == family.casefold()), None)
     size_header = SIZE_HEADER.search(header)
     size_text = size_header[1] if size_header else name[2] if name else None
     size = int(size_text) if size_text else None
-    return ImportedFont(symbols, font, size if size and 1 <= size <= 255 else None, declaration[1])
+    identifier = declaration[1]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", identifier):
+        identifier = font_identifier(identifier)
+    return ImportedFont(symbols, font, size if size and 1 <= size <= 255 else None, identifier, source_font)
